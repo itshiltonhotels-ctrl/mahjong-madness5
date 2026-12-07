@@ -90,12 +90,13 @@ async function sendMail(to, subject, html, text, replyTo) {
   if (ok === res.length) return 'sent';
   return (ok ? 'partial: ' : '') + res.map((x, i) => list[i] + '=' + x).join(' | ');
 }
-const typeLbl = t => t === 'private' ? 'Whole table' : 'Individual seats';
+const typeLbl = t => t === 'private' ? 'One table' : 'Individual seats';
 const VENUE_LINES = ["Watson's Vasanth Nagar", '1st Floor, Kodava Samaja Building', 'Vasanth Nagar, Bengaluru, Karnataka 560001'];
 const MAPS = 'https://www.google.com/maps/search/?api=1&query=Kodava+Samaja+Vasanth+Nagar+Bengaluru+560001';
 const inr2 = n => '₹' + Number(n || 0).toLocaleString('en-IN');
 const fmtDate = d => new Date(d + 'T00:00:00Z').toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
-const payText = b => b.is_test ? 'Paid online (TEST: no money taken)' : b.pay_status === 'Paid' ? 'Paid online' : b.pay_method === 'Online' ? 'Online payment: ' + b.pay_status : b.pay_method + ' (' + b.pay_status + ')';
+const isOutlet = m => /^Pay at/.test(m || '');
+const payText = b => b.is_test ? 'Paid online (TEST: no money taken)' : b.pay_status === 'Paid' ? (isOutlet(b.pay_method) ? 'Paid at the outlet' : 'Paid online') : isOutlet(b.pay_method) ? 'To be paid at the outlet' : b.pay_method === 'Online' ? 'Online payment: ' + b.pay_status : b.pay_method + ' (' + b.pay_status + ')';
 const stripTags = v => String(v).replace(/<br\s*\/?>/gi, ', ').replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"');
 // Builds a clean, mobile-friendly HTML email (tables + inline styles work in Gmail/Outlook) and a plain-text copy.
 function mailDoc({ title, badge, intro, sections = [], outro, button }) {
@@ -110,8 +111,26 @@ function mailDoc({ title, badge, intro, sections = [], outro, button }) {
   return { html, text };
 }
 const adminUrl = () => E.PUBLIC_URL ? ['Open the admin dashboard', E.PUBLIC_URL.replace(/\/$/, '') + '/admin'] : null;
-const bookingRows = (b, staff) => [['Booking ID', b.id, true], ['Location', esc(locName(b.loc))], ['Date', fmtDate(b.date)], ['Time', rng(b.start, b.dur)], ...(staff ? [['Assigned table', 'Table ' + (b.tbl + 1)]] : []), ['People', b.players], ['Game', 'Three rounds'], ['Booking', 'One whole table'], ['Complimentary', 'One soft beverage'], ['Mahjong sets rented', b.sets]];
-const moneyRows = b => [['Table fee', inr2(b.game_fee)], ['Set rental', inr2(b.rental_fee)], ['Total amount', inr2(b.total), true], ['Payment', payText(b)]];
+const bookingRows = (b, staff) => [['Booking ID', b.id, true], ['Location', esc(locName(b.loc))], ['Date', fmtDate(b.date)], ['Time', rng(b.start, b.dur)], ...(staff ? [['Assigned table', 'Table ' + (b.tbl + 1)]] : []), ['People', b.players], ['Booking', 'One table'], ['Complimentary', 'One soft beverage'], ['Mahjong sets rented', b.sets]];
+const moneyRows = b => [['Table fee', inr2(b.game_fee)], ['Set rental', inr2(b.rental_fee)], ['Total amount', inr2(b.total), true], ...(isOutlet(b.pay_method) && b.pay_status !== 'Paid' ? [['Amount to pay at the outlet', inr2(b.total), true]] : []), ['Payment', payText(b)]];
+// ---- WhatsApp alert to the team (WhatsApp Business Cloud API; needs WA_TOKEN, WA_PHONE_ID, WA_TO and an approved template) ----
+const waNums = l => String((E['WA_TO_' + String(l || '').toUpperCase().replace(/[^A-Z0-9]/g, '_')] || E.WA_TO || '')).split(',').map(x => x.replace(/\D/g, '')).map(x => x.length === 10 ? '91' + x : x).filter(x => x.length >= 11);
+const waText = b => `NEW BOOKING ${b.id} | ${locName(b.loc)} | ${fmtDate(b.date)} ${rng(b.start, b.dur)} | ${b.players} people | ${b.name} ${b.phone} | ${isOutlet(b.pay_method) && b.pay_status !== 'Paid' ? 'TO PAY AT OUTLET ' + inr2(b.total) : 'PAID ' + inr2(b.total)}`.replace(/\s+/g, ' ');
+async function notifyWhatsApp(b) {
+  if (!E.WA_TOKEN || !E.WA_PHONE_ID) return 'not_configured';
+  const to = waNums(b.loc); if (!to.length) return 'no_number';
+  const out = await Promise.all(to.map(async n => {
+    let st = 'failed', rid = '';
+    try {
+      const r = await fetch('https://graph.facebook.com/v21.0/' + encodeURIComponent(E.WA_PHONE_ID) + '/messages', { method: 'POST', headers: { Authorization: 'Bearer ' + E.WA_TOKEN, 'Content-Type': 'application/json' }, body: JSON.stringify({ messaging_product: 'whatsapp', to: n, type: 'template', template: { name: E.WA_TEMPLATE || 'booking_alert', language: { code: E.WA_LANG || 'en' }, components: [{ type: 'body', parameters: [{ type: 'text', text: waText(b).slice(0, 900) }] }] } }) });
+      const t = await r.text(); try { rid = (JSON.parse(t).messages || [{}])[0].id || ''; } catch {}
+      st = r.ok ? 'sent' : 'failed:' + r.status + ' ' + t.slice(0, 160);
+    } catch (e) { st = 'failed'; }
+    try { db.prepare('INSERT INTO email_log(at,to_addr,subject,result,resend_id) VALUES(?,?,?,?,?)').run(new Date().toISOString(), 'WhatsApp ' + n, 'WhatsApp: ' + b.id, st.slice(0, 300), ''); } catch {}
+    return st;
+  }));
+  return out.join(',');
+}
 async function notifyBooked(b) {
   const T = b.is_test ? '[TEST] ' : '', tag = b.is_test ? 'TEST' : '';
   const g = mailDoc({ title: "You're booked!", badge: tag, intro: `Hey ${esc(b.name)},<br>Your Mahjong Madness game at ${esc(locName(b.loc))} is confirmed.<br>Here are your booking details:`,
@@ -122,7 +141,8 @@ async function notifyBooked(b) {
     sections: [{ heading: 'Booking', rows: bookingRows(b, true) }, { heading: 'Payment', rows: [...moneyRows(b), ...(b.payment_id ? [['Payment ID', esc(b.payment_id)]] : [])] },
       { heading: 'Guest', rows: [['Name', esc(b.name)], ['Mobile', `<a href="tel:+91${String(b.phone).slice(-10)}" style="color:#101F46">${esc(b.phone)}</a>`], ['Email', b.email ? `<a href="mailto:${esc(b.email)}" style="color:#101F46">${esc(b.email)}</a>` : 'Not given'], ['Special requests', esc(b.requests) || 'None']] }], button: adminUrl() });
   const staff = await sendMail(outletRecipients(b.loc), `${T}NEW BOOKING ${b.id} (${locName(b.loc)}): ${b.date} ${rng(b.start, b.dur)} (${b.players} people)`, st.html, st.text);
-  db.prepare('UPDATE bookings SET email_status=? WHERE id=?').run(`guest:${guest}; staff:${staff}`, b.id);
+  const wa = await notifyWhatsApp(b).catch(() => 'failed');
+  db.prepare('UPDATE bookings SET email_status=? WHERE id=?').run(`guest:${guest}; staff:${staff}` + (wa === 'not_configured' ? '' : `; whatsapp:${wa}`), b.id);
 }
 async function notifyCancelled(b) {
   const T = b.is_test ? '[TEST] ' : '', tag = b.is_test ? 'TEST' : '', refund = b.pay_method === 'Online' && b.pay_status === 'Paid' && !b.is_test;
@@ -191,7 +211,7 @@ async function confirmPaid(id, paymentId) {
   notifyBooked(nb);
   return nb;
 }
-const ADMIN_ONLY = new Set(['users', 'audit', 'report', 'settings', 'refund', 'markrefunded', 'markpaid', 'user/create', 'user/update', 'user/password', 'delete-tests', 'system', 'payu-check', 'backup', 'backup-db', 'emails', 'emails/check', 'outlet/settings', 'outlet/test-email']);
+const ADMIN_ONLY = new Set(['users', 'audit', 'report', 'settings', 'refund', 'markrefunded', 'user/create', 'user/update', 'user/password', 'delete-tests', 'system', 'payu-check', 'backup', 'backup-db', 'emails', 'emails/check', 'outlet/settings', 'outlet/test-email']);
 async function adminApi(req, res, url, sess) {
   const p = url.pathname.slice('/admin/api/'.length), j = (c, o) => json(res, c, o), now = istNow();
   if (ADMIN_ONLY.has(p) && sess.role !== 'admin') return j(403, { error: 'Admin access required.' });
@@ -218,6 +238,7 @@ async function adminApi(req, res, url, sess) {
     add('Website address', /^https:\/\//.test(base) && !/onrender\.com/.test(base) ? 'ok' : 'warn', base ? 'PUBLIC_URL is ' + base + (/onrender\.com/.test(base) ? ' (a Render address: set your own domain when ready)' : '') : 'PUBLIC_URL is not set. Set it to https://mahjongmadness.co.in so PayU returns guests to the right place.');
     add('PayU webhook address', 'info', 'Register this in the PayU dashboard: ' + (base || 'https://YOUR-DOMAIN') + '/api/payu/webhook');
     add('Email sending', E.RESEND_API_KEY && E.FROM_EMAIL ? (/onboarding@resend\.dev/.test(E.FROM_EMAIL) ? 'fail' : 'ok') : 'fail', E.RESEND_API_KEY && E.FROM_EMAIL ? 'From: ' + E.FROM_EMAIL + (/onboarding@resend\.dev/.test(E.FROM_EMAIL) ? " (Resend's testing sender: only your own address receives emails. Use your verified domain.)" : '') : 'RESEND_API_KEY or FROM_EMAIL is missing: no confirmation emails will be sent.');
+    add('WhatsApp alerts to the team', E.WA_TOKEN && E.WA_PHONE_ID && waNums().length ? 'ok' : 'info', E.WA_TOKEN && E.WA_PHONE_ID ? 'WhatsApp alerts go to: ' + (waNums().join(', ') || 'no number set (add WA_TO)') : 'Not connected. The WhatsApp team button on each booking still works. To send automatically, add WA_TOKEN, WA_PHONE_ID, WA_TO and WA_TEMPLATE in Render.');
     add('Booking alert recipients', 'info', STAFF_EMAIL.join(', ') + (E.REPLY_TO ? '. Guest replies go to ' + E.REPLY_TO : ''));
     const recent = db.prepare("SELECT email_status FROM bookings WHERE is_test=0 AND email_status IS NOT NULL ORDER BY created_at DESC LIMIT 20").all(), bad = recent.filter(r => /failed|not_configured/.test(r.email_status)).length;
     add('Recent email delivery', bad ? 'warn' : 'ok', recent.length ? (bad ? bad + ' of the last ' + recent.length + ' bookings had an email that Resend did not accept. Open those bookings and read Email status.' : 'All of the last ' + recent.length + ' bookings had their emails accepted by Resend.') : 'No bookings yet.');
@@ -236,6 +257,7 @@ async function adminApi(req, res, url, sess) {
     audit(req, sess.user, 'backup_downloaded', dump.bookings.length + ' bookings');
     res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Disposition': 'attachment; filename=mahjong-backup-' + now.d + '.json' }); return res.end(JSON.stringify(dump, null, 1));
   }
+  if (p === 'wa-text') { const b = db.prepare('SELECT * FROM bookings WHERE id=?').get(g('id')); if (!b || !okLoc(b.loc)) return j(404, { error: 'Booking not found.' }); return j(200, { text: waText(b), to: waNums(b.loc)[0] || '' }); }
   if (p === 'emails') {
     const q = g('q').toLowerCase().trim(); let r = db.prepare('SELECT * FROM email_log ORDER BY id DESC LIMIT 400').all();
     if (q) r = r.filter(x => (x.to_addr + ' ' + x.subject).toLowerCase().includes(q));
@@ -266,12 +288,13 @@ async function adminApi(req, res, url, sess) {
     const lc = g('loc'), from = g('from'), to = g('to'), grp = ['month', 'outlet'].includes(g('group')) ? g('group') : 'day', basis = g('basis') === 'paid' ? 'paid' : 'play';
     const dateOf = b => basis === 'paid' ? toIstDate(b.paid_at || b.created_at) : b.date;
     const sel = db.prepare(`SELECT * FROM bookings WHERE status IN ('confirmed','cancelled','held')`).all().filter(b => { const d = dateOf(b); return !b.is_test && okLoc(b.loc) && (!lc || b.loc === lc) && (!from || d >= from) && (!to || d <= to); });
-    const blank = k => ({ period: k, bookings: 0, people: 0, table_fees: 0, rental_fees: 0, gross: 0, collected: 0, refunded: 0, refund_pending: 0, awaiting: 0, awaiting_amt: 0, unpaid_cancelled: 0, unpaid_amt: 0, cancelled: 0, net: 0 });
+    const blank = k => ({ period: k, bookings: 0, people: 0, table_fees: 0, rental_fees: 0, gross: 0, collected: 0, refunded: 0, refund_pending: 0, collected_outlet: 0, outlet_due: 0, awaiting: 0, awaiting_amt: 0, unpaid_cancelled: 0, unpaid_amt: 0, cancelled: 0, net: 0 });
     const add = (a, b) => {
       if (b.status === 'held') { a.awaiting++; a.awaiting_amt += b.total; return; }
       if (unpaidCx(b)) { a.unpaid_cancelled++; a.unpaid_amt += b.total; return; }
       if (b.status === 'confirmed') { a.bookings++; a.people += b.players; a.table_fees += b.game_fee; a.rental_fees += b.rental_fee; a.gross += b.total; } else a.cancelled++;
-      if (b.pay_status === 'Paid') a.collected += b.total;
+      if (b.pay_status === 'Paid') { a.collected += b.total; if (isOutlet(b.pay_method)) a.collected_outlet += b.total; }
+      else if (b.status === 'confirmed' && isOutlet(b.pay_method)) a.outlet_due += b.total;
       if (b.refund_status === 'Refunded') a.refunded += b.total; else if (String(b.refund_status || '').startsWith('Refund')) a.refund_pending += b.total;
     };
     const groups = new Map(), byOut = new Map(act.filter(l => !lc || l === lc).map(l => [l, blank(locName(l))]));
@@ -283,10 +306,10 @@ async function adminApi(req, res, url, sess) {
     const fin = a => { a.net = a.collected - a.refunded - a.refund_pending; return a; };
     const list = [...groups.values()].map(fin).sort((a, b) => a.period.localeCompare(b.period)), outlets = [...byOut.values()].map(fin);
     const tot = blank('Total'); list.forEach(a => { for (const k of Object.keys(tot)) if (k !== 'period') tot[k] += a[k]; });
-    const pay = { paid: { count: 0, amount: 0 }, refunded: { count: 0, amount: 0 }, refund_pending: { count: 0, amount: 0 }, awaiting: { count: 0, amount: 0 }, not_paid: { count: 0, amount: 0 } };
+    const pay = { paid: { count: 0, amount: 0 }, paid_outlet: { count: 0, amount: 0 }, outlet_due: { count: 0, amount: 0 }, refunded: { count: 0, amount: 0 }, refund_pending: { count: 0, amount: 0 }, awaiting: { count: 0, amount: 0 }, not_paid: { count: 0, amount: 0 } };
     const bump = (k, b) => { pay[k].count++; pay[k].amount += b.total; };
-    for (const b of sel) { if (b.status === 'held') bump('awaiting', b); else if (unpaidCx(b)) bump('not_paid', b); else if (b.pay_status === 'Paid') { if (b.refund_status === 'Refunded') bump('refunded', b); else if (String(b.refund_status || '').startsWith('Refund')) bump('refund_pending', b); else if (b.status === 'confirmed') bump('paid', b); } }
-    const payments = sel.filter(b => b.pay_status === 'Paid' || b.refund_status || b.status === 'held' || unpaidCx(b)).map(b => ({ location: locName(b.loc), date: dateOf(b), play_date: b.date, id: b.id, name: b.name, phone: b.phone, method: b.pay_method, payment_id: b.payment_id || '', txnid: b.order_id || '', amount: b.total, pay_status: b.pay_status, status: b.status, refund_status: b.refund_status || '', state: pstate(b), cancel_reason: b.cancel_reason || '', paid_at: b.paid_at || b.created_at || '' })).sort((a, b) => b.date.localeCompare(a.date));
+    for (const b of sel) { if (b.status === 'held') bump('awaiting', b); else if (unpaidCx(b)) bump('not_paid', b); else if (b.pay_status === 'Paid') { if (b.refund_status === 'Refunded') bump('refunded', b); else if (String(b.refund_status || '').startsWith('Refund')) bump('refund_pending', b); else if (b.status === 'confirmed') bump(isOutlet(b.pay_method) ? 'paid_outlet' : 'paid', b); } else if (b.status === 'confirmed' && isOutlet(b.pay_method)) bump('outlet_due', b); }
+    const payments = sel.filter(b => b.pay_status === 'Paid' || (b.status === 'confirmed' && isOutlet(b.pay_method)) || b.refund_status || b.status === 'held' || unpaidCx(b)).map(b => ({ location: locName(b.loc), date: dateOf(b), play_date: b.date, id: b.id, name: b.name, phone: b.phone, method: b.pay_method, payment_id: b.payment_id || '', txnid: b.order_id || '', amount: b.total, pay_status: b.pay_status, status: b.status, refund_status: b.refund_status || '', state: pstate(b), cancel_reason: b.cancel_reason || '', paid_at: b.paid_at || b.created_at || '' })).sort((a, b) => b.date.localeCompare(a.date));
     return j(200, { groups: list, totals: tot, outlets, by_payment: pay, payments });
   }
   if (p === 'day') {
@@ -305,6 +328,7 @@ async function adminApi(req, res, url, sess) {
       if (!okLoc(b.loc) || (g('loc') && b.loc !== g('loc'))) return false;
       if (pm === 'online' && b.pay_method !== 'Online') return false;
       if (pm === 'venue' && b.pay_method === 'Online') return false;
+      if (ps === 'outletdue' && !(b.status === 'confirmed' && isOutlet(b.pay_method) && b.pay_status !== 'Paid')) return false;
       if (ps === 'paid' && b.pay_status !== 'Paid') return false;
       if (ps === 'pending' && b.pay_status === 'Paid') return false;
       if (ps === 'refund' && !String(b.refund_status || '').startsWith('Refund')) return false;
@@ -339,7 +363,15 @@ async function adminApi(req, res, url, sess) {
     } catch (e) { return j(502, { error: 'Could not reach PayU. Try again, or refund from your PayU dashboard and use Mark refunded.' }); }
   }
   if (p === 'markrefunded') { db.prepare(`UPDATE bookings SET refund_status='Refunded' WHERE id=? AND status='cancelled'`).run(x.id || ''); audit(req, sess.user, 'refund_marked_done', x.id); return j(200, { ok: true }); }
-  if (p === 'markpaid') { db.prepare(`UPDATE bookings SET pay_status='Paid' WHERE id=? AND status='confirmed'`).run(x.id || ''); return j(200, { ok: true }); }
+  if (p === 'markpaid') { // staff collect cash / card / UPI at the outlet
+    const b = live(x.id), m = ['Cash', 'Card', 'UPI'].includes(x.method) ? x.method : '';
+    if (!b || b.status !== 'confirmed') return j(404, { error: 'Booking not found.' });
+    if (!isOutlet(b.pay_method)) return j(400, { error: 'This booking is paid online.' });
+    if (b.pay_status === 'Paid') return j(400, { error: 'Already marked as paid.' });
+    if (!m) return j(400, { error: 'Choose Cash, Card or UPI.' });
+    db.prepare(`UPDATE bookings SET pay_status='Paid',payment_id=?,paid_at=? WHERE id=?`).run('OUTLET-' + m.toUpperCase(), new Date().toISOString(), b.id);
+    audit(req, sess.user, 'paid_at_outlet', b.id + ' ' + m + ' ₹' + b.total); return j(200, { ok: true });
+  }
   if (p === 'move') {
     const b = live(x.id), t = +x.tbl; if (!b) return j(404, { error: 'Booking not found.' });
     if (!(t >= 0 && t < tablesOf(b.loc))) return j(400, { error: 'Invalid table.' });
@@ -495,7 +527,7 @@ function limited(req) {
 const TOO_MANY = { error: 'Too many attempts. Please try again in 15 minutes, or contact our booking team: Alka Nagpal +91 99801 36969 or Vedashree +91 98452 71738.' };
 // Cancels a booking row; if it was paid online, flag a refund as due (staff trigger the actual refund).
 const unpaidCx = b => b.status === 'cancelled' && /^Payment not received/.test(b.cancel_reason || '');
-const pstate = b => b.status === 'held' ? 'Awaiting payment' : unpaidCx(b) ? 'Cancelled: payment not received' : b.refund_status === 'Refunded' ? 'Refunded' : String(b.refund_status || '').startsWith('Refund') ? 'Refund pending' : b.status === 'cancelled' ? 'Cancelled' : b.pay_status === 'Paid' ? 'Paid' : b.pay_status;
+const pstate = b => b.status === 'held' ? 'Awaiting payment' : unpaidCx(b) ? 'Cancelled: payment not received' : b.refund_status === 'Refunded' ? 'Refunded' : String(b.refund_status || '').startsWith('Refund') ? 'Refund pending' : b.status === 'cancelled' ? 'Cancelled' : b.pay_status === 'Paid' ? (isOutlet(b.pay_method) ? 'Paid at outlet' : 'Paid') : isOutlet(b.pay_method) ? 'To collect at outlet' : b.pay_status;
 // A booking waiting for payment is cancelled automatically when its hold runs out, and its table is released.
 function expireHolds() {
   const rows = db.prepare(`SELECT id,total,loc FROM bookings WHERE status='held' AND hold_until<?`).all(Date.now());
@@ -596,14 +628,18 @@ http.createServer(async (req, res) => {
       if (!/^\S+@\S+\.\S+$/.test(x.email || '')) errs.push('Valid email required.');
       if (!x.agreed) errs.push('Terms must be accepted.');
       if (errs.length) return json(res, 400, { error: errs.join(' ') });
-      const online = true; // all bookings are paid online
+      const online = x.pay !== 'outlet'; // guest chooses: pay online now, or pay (cash/card/UPI) at the outlet
+      if (!online) {
+        const open = db.prepare(`SELECT COUNT(*) c FROM bookings WHERE phone=? AND status='confirmed' AND pay_method LIKE 'Pay at%' AND pay_status!='Paid' AND date>=?`).get(String(x.phone).replace(/\D/g, '').slice(-10), now.d).c;
+        if (open >= 3) return json(res, 429, { error: 'This mobile number already has 3 bookings waiting to be paid at the outlet. Please pay online, or contact our booking team.' });
+      }
       if (online && !PAYU() && !TESTPAY()) return json(res, 400, { error: 'Online booking is temporarily unavailable. Please contact our booking team: Alka Nagpal +91 99801 36969 or Vedashree +91 98452 71738.' });
       let b;
       db.exec('BEGIN IMMEDIATE'); // atomic: no two guests can take the same capacity
       try {
         const t = allocate(x.date, x.start, x.type, n, q, undefined, undefined, x.loc);
         if (t < 0) { db.exec('ROLLBACK'); return json(res, 409, { error: 'Sorry, that capacity was just taken. Please pick another slot.' }); }
-        b = { id: refId(), name: String(x.name).trim(), phone: String(x.phone).replace(/\D/g, ''), email: x.email.trim(), date: x.date, start: x.start, players: n, type: x.type, tbl: t, sets: q, game_fee: CFG.fee, rental_fee: q * CFG.rent, total: CFG.fee + q * CFG.rent, loc: x.loc, pay_method: online ? 'Online' : 'Pay at venue', pay_status: online ? 'Awaiting payment' : 'Pending', requests: String(x.requests || '').slice(0, 500) };
+        b = { id: refId(), name: String(x.name).trim(), phone: String(x.phone).replace(/\D/g, ''), email: x.email.trim(), date: x.date, start: x.start, players: n, type: x.type, tbl: t, sets: q, game_fee: CFG.fee, rental_fee: q * CFG.rent, total: CFG.fee + q * CFG.rent, loc: x.loc, pay_method: online ? 'Online' : 'Pay at outlet', pay_status: online ? 'Awaiting payment' : 'Pending', requests: String(x.requests || '').slice(0, 500) };
         db.prepare(`INSERT INTO bookings(id,name,phone,email,date,start,players,type,tbl,sets,game_fee,rental_fee,total,pay_method,pay_status,requests,status,hold_until,loc,dur) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
           .run(b.id, b.name, b.phone, b.email, b.date, b.start, b.players, b.type, b.tbl, b.sets, b.game_fee, b.rental_fee, b.total, b.pay_method, b.pay_status, b.requests, online ? 'held' : 'confirmed', online ? Date.now() + HOLD * 60000 : null, b.loc, CFG.dur);
         db.exec('COMMIT');
@@ -615,6 +651,7 @@ http.createServer(async (req, res) => {
       }
       if (online) return json(res, 201, { booking: b, payu: payuStart(b, req), holdMinutes: HOLD });
       notifyBooked(b); // async, booking is already saved
+      audit(req, 'guest', 'booked_pay_at_outlet', b.id + ' ' + b.loc);
       return json(res, 201, { booking: b });
     }
 
