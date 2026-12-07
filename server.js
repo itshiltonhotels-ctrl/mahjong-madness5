@@ -30,6 +30,7 @@ db.exec(`CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT, 
 try { db.exec("ALTER TABLE users ADD COLUMN outlets TEXT DEFAULT ''"); } catch {}
 db.exec("UPDATE users SET outlets='vasanth-nagar' WHERE role='staff' AND (outlets IS NULL OR outlets='')"); // older outlet users keep working
 db.exec(`CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, username TEXT, expires INTEGER)`);
+db.exec(`CREATE TABLE IF NOT EXISTS email_log(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, to_addr TEXT, subject TEXT, result TEXT, resend_id TEXT)`);
 db.exec(`CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, username TEXT, action TEXT, detail TEXT, ip TEXT)`);
 try { db.exec("ALTER TABLE blocks ADD COLUMN loc TEXT DEFAULT 'vasanth-nagar'"); } catch {}
 const getSet = (k, d) => { const r = db.prepare('SELECT v FROM settings WHERE k=?').get(k); return r ? +r.v : d; };
@@ -72,10 +73,14 @@ function allocate(date, s, type, n, sets, ignore, only, loc, dur) {
 function refId() { return 'MM-' + crypto.randomBytes(3).toString('hex').toUpperCase(); }
 
 async function sendOne(to, subject, html, text, replyTo) {
+  let st = 'failed', rid = '';
   try {
     const r = await fetch('https://api.resend.com/emails', { method: 'POST', headers: { Authorization: 'Bearer ' + E.RESEND_API_KEY, 'Content-Type': 'application/json' }, body: JSON.stringify({ from: E.FROM_EMAIL, to: [to], reply_to: replyTo || E.REPLY_TO || STAFF_EMAIL, subject, html, ...(text ? { text } : {}) }) });
-    return r.ok ? 'sent' : 'failed:' + r.status + ' ' + (await r.text()).slice(0, 160);
-  } catch (e) { return 'failed'; }
+    const t = await r.text(); try { rid = JSON.parse(t).id || ''; } catch {}
+    st = r.ok ? 'sent' : 'failed:' + r.status + ' ' + t.slice(0, 160);
+  } catch (e) { st = 'failed'; }
+  try { db.prepare('INSERT INTO email_log(at,to_addr,subject,result,resend_id) VALUES(?,?,?,?,?)').run(new Date().toISOString(), to, String(subject).slice(0, 200), st.slice(0, 300), rid); } catch {}
+  return st;
 }
 // One separate email per recipient, so one blocked address can never stop the others from being delivered.
 async function sendMail(to, subject, html, text, replyTo) {
@@ -186,7 +191,7 @@ async function confirmPaid(id, paymentId) {
   notifyBooked(nb);
   return nb;
 }
-const ADMIN_ONLY = new Set(['users', 'audit', 'report', 'settings', 'refund', 'markrefunded', 'markpaid', 'user/create', 'user/update', 'user/password', 'delete-tests', 'system', 'payu-check', 'backup', 'backup-db', 'outlet/settings', 'outlet/test-email']);
+const ADMIN_ONLY = new Set(['users', 'audit', 'report', 'settings', 'refund', 'markrefunded', 'markpaid', 'user/create', 'user/update', 'user/password', 'delete-tests', 'system', 'payu-check', 'backup', 'backup-db', 'emails', 'emails/check', 'outlet/settings', 'outlet/test-email']);
 async function adminApi(req, res, url, sess) {
   const p = url.pathname.slice('/admin/api/'.length), j = (c, o) => json(res, c, o), now = istNow();
   if (ADMIN_ONLY.has(p) && sess.role !== 'admin') return j(403, { error: 'Admin access required.' });
@@ -230,6 +235,11 @@ async function adminApi(req, res, url, sess) {
     const dump = { exported_at: new Date().toISOString(), bookings: db.prepare('SELECT * FROM bookings ORDER BY created_at').all(), blocks: db.prepare('SELECT * FROM blocks').all(), settings: db.prepare("SELECT * FROM settings WHERE k<>'write_test'").all(), users: db.prepare('SELECT id,username,name,role,outlets,active,created_at,last_login FROM users').all(), audit: db.prepare('SELECT * FROM audit ORDER BY id').all() };
     audit(req, sess.user, 'backup_downloaded', dump.bookings.length + ' bookings');
     res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Disposition': 'attachment; filename=mahjong-backup-' + now.d + '.json' }); return res.end(JSON.stringify(dump, null, 1));
+  }
+  if (p === 'emails') {
+    const q = g('q').toLowerCase().trim(); let r = db.prepare('SELECT * FROM email_log ORDER BY id DESC LIMIT 400').all();
+    if (q) r = r.filter(x => (x.to_addr + ' ' + x.subject).toLowerCase().includes(q));
+    return j(200, { emails: r.slice(0, 200) });
   }
   if (p === 'me') return j(200, { user: sess.user, role: sess.role, owner: sess.user === OWNER(), test_mode: TESTPAY(), locs: myLocs, retired: sess.role === 'admin' ? RETIRED : {}, outlets: sess.outlets });
   if (!act.length && p !== 'me/password' && p !== 'export-log') return j(403, { error: 'No outlet is assigned to your account. Please ask an admin.' });
@@ -392,6 +402,12 @@ async function adminApi(req, res, url, sess) {
     const rc = outletRecipients(l), m = mailDoc({ title: 'Test alert: ' + locName(l), intro: 'This is a test of the booking alert emails for this outlet. If you can read this, new-booking and cancellation alerts for this outlet will reach you.', sections: [{ rows: [['Outlet', esc(locName(l))], ['Recipients', esc(rc.join(', '))]] }] });
     const results = await Promise.all(rc.map(async to => ({ to, status: await sendOne(to, 'Test alert: ' + locName(l), m.html, m.text, outletEmails(l)[0]) })));
     audit(req, sess.user, 'outlet_test_email', locName(l) + ' -> ' + rc.join(', ')); return j(200, { results });
+  }
+  if (p === 'emails/check') {
+    if (!E.RESEND_API_KEY) return j(400, { error: 'RESEND_API_KEY is missing in Render.' });
+    const rid = String(x.id || ''); if (!/^[A-Za-z0-9_-]{6,80}$/.test(rid)) return j(400, { error: 'No Resend email ID saved for this email.' });
+    try { const r = await fetch('https://api.resend.com/emails/' + rid, { headers: { Authorization: 'Bearer ' + E.RESEND_API_KEY } }), t = await r.text(); let ev = ''; try { ev = JSON.parse(t).last_event || ''; } catch {} return j(200, { event: ev || (r.ok ? 'unknown' : 'error ' + r.status) }); }
+    catch (e) { return j(200, { event: 'could not reach Resend' }); }
   }
   if (p === 'export-log') { audit(req, sess.user, 'export', String(x.what || '').slice(0, 100)); return j(200, { ok: true }); }
   if (p === 'me/password') {
