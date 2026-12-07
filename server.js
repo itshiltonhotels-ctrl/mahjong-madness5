@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 const E = process.env;
 const PORT = E.PORT || 3000;
 const CFG = { tables: 4, cap: 4, fee: 1000, rent: 500, sets: +(E.RENTAL_SETS || 8), open: 720, close: 1200, dur: 180, step: 30 }; // dur = length of a NEW booking in minutes (older bookings keep their own length)
-const STAFF_EMAIL = [...new Set([...(E.STAFF_EMAIL || 'murali.dg@shiltonhospitality.com').split(','), ...(E.STAFF_EMAIL_2 || 'alkanagpal@hotmail.com').split(',')].map(x => x.trim()).filter(Boolean))]; // everyone who gets booking alerts
+const STAFF_EMAIL = [...new Set([...(E.STAFF_EMAIL || 'murali.dg@shiltonhospitality.com').split(','), ...(E.STAFF_EMAIL_2 || 'alkanagpal@hotmail.com').split(','), ...(E.STAFF_EMAIL_3 || 'accounts.watsons@shiltonhospitality.com').split(',')].map(x => x.trim()).filter(Boolean))]; // everyone who gets booking alerts
 const LOCS = { 'vasanth-nagar': "Watson's Vasanth Nagar", 'ulsoor': "Watson's Ulsoor", 'indiranagar': "Watson's Indiranagar" };
 const RETIRED = { 'starlight': 'STAR LIGHT Sahakar Nagar (closed)' }; // closed outlets: no new bookings, old bookings stay saved
 const DEFAULT_LOC = 'vasanth-nagar', locName = l => LOCS[l] || RETIRED[l] || LOCS[DEFAULT_LOC];
@@ -39,7 +39,8 @@ const setSet = (k, v) => db.prepare('INSERT INTO settings(k,v) VALUES(?,?) ON CO
 const skey = (k, l) => !l || l === DEFAULT_LOC ? k : k + ':' + l;
 const tablesOf = l => { const n = Math.round(getSet(skey('tables', l), CFG.tables)); return n >= 1 && n <= 12 ? n : CFG.tables; };
 const validEmail = x => /^\S+@\S+\.\S+$/.test(x);
-const outletEmails = l => getStr(skey('alert_emails', l)).split(/[,;\s]+/).map(x => x.trim()).filter(validEmail);
+const DEFAULT_ALERTS = { 'vasanth-nagar': 'manager.vnagar@watsons.org.in', 'indiranagar': 'manager.indiranagar@watsons.org.in, indiranagar@watsons.org.in', 'ulsoor': 'manager.ulsoor@watsons.org.in, ulsoor@watsons.org.in' }; // used until an admin saves other addresses
+const outletEmails = l => (getStr(skey('alert_emails', l)) || DEFAULT_ALERTS[l] || '').split(/[,;\s]+/).map(x => x.trim()).filter(validEmail);
 // Booking alerts go to the outlet's own addresses (plus head office unless switched off). With none set, head office gets them.
 const outletRecipients = l => { const own = outletEmails(l), head = getStr(skey('alert_head', l), '1') !== '0'; return [...new Set(own.length ? [...own, ...(head ? STAFF_EMAIL : [])] : STAFF_EMAIL)]; };
 const setsAvail = l => Math.max(0, getSet(skey('sets_total', l), CFG.sets) - getSet(skey('sets_damaged', l), 0));
