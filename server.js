@@ -42,7 +42,8 @@ const validEmail = x => /^\S+@\S+\.\S+$/.test(x);
 const DEFAULT_ALERTS = { 'vasanth-nagar': 'manager.vnagar@watsons.org.in', 'indiranagar': 'manager.indiranagar@watsons.org.in, indiranagar@watsons.org.in', 'ulsoor': 'manager.ulsoor@watsons.org.in, ulsoor@watsons.org.in' }; // used until an admin saves other addresses
 const outletEmails = l => (getStr(skey('alert_emails', l)) || DEFAULT_ALERTS[l] || '').split(/[,;\s]+/).map(x => x.trim()).filter(validEmail);
 // Booking alerts go to the outlet's own addresses (plus head office unless switched off). With none set, head office gets them.
-const outletRecipients = l => { const own = outletEmails(l), head = getStr(skey('alert_head', l), '1') !== '0'; return [...new Set(own.length ? [...own, ...(head ? STAFF_EMAIL : [])] : STAFF_EMAIL)]; };
+const ALWAYS_CC = (E.ALWAYS_CC || 'alkanagpal@hotmail.com,alkanagpal123@gmail.com').split(',').map(x => x.trim()).filter(Boolean); // get every booking and cancellation alert, whatever the outlet settings say
+const outletRecipients = l => { const own = outletEmails(l), head = getStr(skey('alert_head', l), '1') !== '0'; return [...new Set([...(own.length ? [...own, ...(head ? STAFF_EMAIL : [])] : STAFF_EMAIL), ...ALWAYS_CC])]; };
 const setsAvail = l => Math.max(0, getSet(skey('sets_total', l), CFG.sets) - getSet(skey('sets_damaged', l), 0));
 function blockOcc() { // table closures shown to the booking page as occupied tables
   const out = [];
